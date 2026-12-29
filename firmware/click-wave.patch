@@ -1,0 +1,2161 @@
+diff --git a/apps/iap/iap-core.c b/apps/iap/iap-core.c
+index 637faf9..791a8ff 100644
+--- a/apps/iap/iap-core.c
++++ b/apps/iap/iap-core.c
+@@ -671,6 +671,11 @@ static void iap_malloc(void)
+ 
+ void iap_bitrate_set(const int ratenum)
+ {
++#ifdef HAVE_SERIAL_RAW
++    /* set again when raw mode ends */
++    if (serial_raw_active())
++        return;
++#endif
+     switch(ratenum)
+     {
+         case 0:
+@@ -745,6 +750,10 @@ void iap_send_tx(void)
+ 
+ #if defined(LOGF_ENABLE) && defined(ROCKBOX_HAS_LOGF)
+     logf("T: %s", hexstring(txstart+3, (iap_txnext - txstart)-3));
++#endif
++#ifdef HAVE_SERIAL_RAW
++    if (serial_raw_active())
++        return;
+ #endif
+     for (i=0; i <= (iap_txnext - txstart); i++)
+     {
+diff --git a/apps/plugin.c b/apps/plugin.c
+index b48efb7..76b3c81 100644
+--- a/apps/plugin.c
++++ b/apps/plugin.c
+@@ -41,6 +41,10 @@
+ #include "storage.h"
+ #include "pcmbuf.h"
+ #include "errno.h"
++#ifdef HAVE_SERIAL_RAW
++#include "serial.h"
++#include "iap.h"
++#endif
+ #include "diacritic.h"
+ #include "pathfuncs.h"
+ #include "load_code.h"
+@@ -186,6 +190,18 @@ static void plugin_check_open_close__exit(void)
+ 
+ #endif /* HAVE_PLUGIN_CHECK_OPEN_CLOSE */
+ 
++#ifdef HAVE_SERIAL_RAW
++/* Give the dock serial port back to iAP */
++static void plugin_serial_raw_close(void)
++{
++    serial_raw_close();
++#ifdef IPOD_ACCESSORY_PROTOCOL
++    iap_reset_state(IF_IAP_MP(0));
++    iap_bitrate_set(global_settings.serial_bitrate);
++#endif
++}
++#endif
++
+ static const struct plugin_api rockbox_api = {
+     rbversion,
+     &global_settings,
+@@ -905,6 +921,13 @@ static const struct plugin_api rockbox_api = {
+ #if defined(HAVE_LCD_ENABLE) || defined(HAVE_LCD_SLEEP)
+     lcd_active,
+ #endif
++#ifdef HAVE_SERIAL_RAW
++    serial_raw_open,
++    plugin_serial_raw_close,
++    serial_raw_connected,
++    serial_raw_read,
++    serial_raw_write,
++#endif
+ };
+ 
+ static int plugin_buffer_handle;
+diff --git a/apps/plugin.h b/apps/plugin.h
+index 9047842..9b388b3 100644
+--- a/apps/plugin.h
++++ b/apps/plugin.h
+@@ -181,7 +181,7 @@ int plugin_open(const char *plugin, const char *parameter);
+  * when this happens please take the opportunity to sort in
+  * any new functions "waiting" at the end of the list.
+  */
+-#define PLUGIN_API_VERSION 287
++#define PLUGIN_API_VERSION 288
+ 
+ /* 239 Marks the removal of ARCHOS HWCODEC and CHARCELL */
+ 
+@@ -1070,6 +1070,13 @@ struct plugin_api {
+ #if defined(HAVE_LCD_ENABLE) || defined(HAVE_LCD_SLEEP)
+     bool (*lcd_active)(void);
+ #endif
++#ifdef HAVE_SERIAL_RAW
++    bool (*serial_raw_open)(int rate);
++    void (*serial_raw_close)(void);
++    bool (*serial_raw_connected)(void);
++    int (*serial_raw_read)(void *buf, int len);
++    int (*serial_raw_write)(const void *buf, int len);
++#endif
+ };
+ 
+ /* plugin header */
+diff --git a/apps/plugins/CATEGORIES b/apps/plugins/CATEGORIES
+index 344e001..820afb3 100644
+--- a/apps/plugins/CATEGORIES
++++ b/apps/plugins/CATEGORIES
+@@ -18,6 +18,7 @@ chessbox,games
+ chessclock,apps
+ chip8,viewers
+ chopper,games
++clickwave,apps
+ clix,games
+ clock,apps
+ codebuster,games
+diff --git a/apps/plugins/SUBDIRS b/apps/plugins/SUBDIRS
+index 3ee0551..3065962 100644
+--- a/apps/plugins/SUBDIRS
++++ b/apps/plugins/SUBDIRS
+@@ -34,6 +34,11 @@ fft
+ #endif
+ 
+ chessbox
++
++/* needs the dock connector serial port */
++#ifdef HAVE_SERIAL_RAW
++clickwave
++#endif
+ fractals
+ imageviewer
+ sudoku
+diff --git a/apps/plugins/clickwave/SOURCES b/apps/plugins/clickwave/SOURCES
+new file mode 100644
+index 0000000..45d6ded
+--- /dev/null
++++ b/apps/plugins/clickwave/SOURCES
+@@ -0,0 +1,2 @@
++clickwave.c
++mc_client.c
+diff --git a/apps/plugins/clickwave/clickwave.c b/apps/plugins/clickwave/clickwave.c
+new file mode 100644
+index 0000000..56691fd
+--- /dev/null
++++ b/apps/plugins/clickwave/clickwave.c
+@@ -0,0 +1,858 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Jukebox    |    |   (  <_> )  \___|    < | \_\ (  <_> > <  <
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
++ *                     \/            \/     \/    \/            \/
++ *
++ * Copyright (C) 2002 by Alan Korr & Nick Robinson
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
++ * KIND, either express or implied.
++ *
++ ****************************************************************************/
++
++/* Click Wave: messenger for a MeshCore LoRa mesh node on the dock connector's serial
++ * port. The node runs the companion radio firmware's serial variant. */
++#include "plugin.h"
++#include "lib/simple_viewer.h"
++#include "mc_client.h"
++
++#define BITRATE       115200
++#define DATA_DIR      ROCKBOX_DIR "/clickwave"
++#define HISTORY_FILE  DATA_DIR "/messages.dat"
++#define CONFIG_FILE   DATA_DIR "/config.txt"
++#define REPLIES_FILE  DATA_DIR "/replies.txt"
++
++#define HISTORY_MAGIC 0x4d434831 /* "MCH1" */
++#define MAX_MESSAGES  200
++#define MAX_REPLIES   20
++#define REPLY_LEN     80
++#define SAVE_DELAY    (30*HZ)
++
++/* A node without a battery backed clock starts up in the past */
++#define CLOCK_VALID   1767225600 /* 2026-01-01 */
++
++enum { ST_RECEIVED, ST_QUEUED, ST_SENT, ST_DELIVERED, ST_FAILED };
++
++struct message /* stored in the history file as is */
++{
++    uint32_t id;
++    uint32_t ack;
++    uint32_t timestamp;
++    uint8_t status;
++    uint8_t is_channel;
++    uint8_t channel;
++    uint8_t path_len;
++    uint8_t key[MC_KEY_PREFIX];
++    int8_t snr4;
++    uint8_t reserved;
++    char peer[MC_NAME_LEN];     /* contact or channel name */
++    char text[MC_MAX_FRAME];
++};
++
++struct history_header
++{
++    uint32_t magic, message_size, count, next_id;
++};
++
++struct dest
++{
++    bool is_channel;
++    uint8_t channel;
++    uint8_t key[MC_KEY_PREFIX];
++    char name[MC_NAME_LEN];
++};
++
++static struct mc_client client;
++static struct message messages[MAX_MESSAGES]; /* oldest first */
++static int num_messages;
++static uint32_t next_id = 1;
++static bool unsaved;
++static long save_tick;
++
++static char replies[MAX_REPLIES][REPLY_LEN];
++static int num_replies;
++
++static int utc_offset;          /* minutes */
++static bool utc_offset_set;
++static bool clock_asked;
++
++static bool changed;            /* something on screen may be out of date */
++static bool arrived;
++static bool usb;                /* leave the plugin, USB was connected */
++
++/** messages **/
++
++static struct message *new_message(void)
++{
++    if (num_messages == MAX_MESSAGES)
++    {
++        num_messages--;
++        rb->memmove(&messages[0], &messages[1],
++                    num_messages * sizeof(messages[0]));
++    }
++    struct message *m = &messages[num_messages++];
++    rb->memset(m, 0, sizeof(*m));
++    m->id = next_id++;
++    changed = true;
++    if (!unsaved)
++        save_tick = *rb->current_tick + SAVE_DELAY;
++    unsaved = true;
++    return m;
++}
++
++static void set_peer(struct message *m)
++{
++    if (m->is_channel)
++    {
++        const struct mc_channel *ch = mc_find_channel(&client, m->channel);
++        if (ch)
++            rb->strlcpy(m->peer, ch->name, sizeof(m->peer));
++        else
++            rb->snprintf(m->peer, sizeof(m->peer), "Channel %d", m->channel);
++    }
++    else
++    {
++        const struct mc_contact *ct = mc_find_contact(&client, m->key);
++        if (ct)
++            rb->strlcpy(m->peer, ct->name, sizeof(m->peer));
++        else
++            rb->snprintf(m->peer, sizeof(m->peer), "%02X%02X%02X",
++                         m->key[0], m->key[1], m->key[2]);
++    }
++}
++
++static void on_message(const struct mc_message *msg)
++{
++    struct message *m = new_message();
++
++    m->status = ST_RECEIVED;
++    m->timestamp = msg->timestamp;
++    m->is_channel = msg->is_channel;
++    m->channel = msg->channel;
++    m->path_len = msg->path_len;
++    m->snr4 = msg->snr4;
++    rb->memcpy(m->key, msg->key, MC_KEY_PREFIX);
++    rb->strlcpy(m->text, msg->text, sizeof(m->text));
++    set_peer(m);
++    arrived = true;
++}
++
++static void on_send_status(uint32_t id, enum mc_send_status st, uint32_t ack)
++{
++    for (int i = num_messages - 1; i >= 0; i--)
++    {
++        struct message *m = &messages[i];
++
++        if (st == MC_SEND_DELIVERED)
++        {
++            if (m->status != ST_SENT || !ack || m->ack != ack)
++                continue;
++            m->status = ST_DELIVERED;
++        }
++        else
++        {
++            if (m->id != id)
++                continue;
++            m->status = st == MC_SEND_SENT ? ST_SENT : ST_FAILED;
++            m->ack = ack;
++        }
++        changed = true;
++        unsaved = true;
++        return;
++    }
++}
++
++static int port_write(const void *buf, int len)
++{
++    return rb->serial_raw_write(buf, len);
++}
++
++static const struct mc_callbacks callbacks =
++{
++    .write = port_write,
++    .on_message = on_message,
++    .on_send_status = on_send_status,
++};
++
++/** files **/
++
++static void load_history(void)
++{
++    struct history_header hdr;
++    int fd = rb->open(HISTORY_FILE, O_RDONLY);
++
++    if (fd < 0)
++        return;
++
++    if (rb->read(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr) &&
++        hdr.magic == HISTORY_MAGIC &&
++        hdr.message_size == sizeof(struct message) &&
++        hdr.count <= MAX_MESSAGES)
++    {
++        ssize_t size = hdr.count * sizeof(struct message);
++        if (rb->read(fd, messages, size) == size)
++        {
++            num_messages = hdr.count;
++            next_id = hdr.next_id;
++        }
++    }
++    rb->close(fd);
++
++    for (int i = 0; i < num_messages; i++)
++    {
++        /* we quit before hearing back */
++        if (messages[i].status == ST_QUEUED)
++            messages[i].status = ST_FAILED;
++        messages[i].peer[MC_NAME_LEN - 1] = 0;
++        messages[i].text[MC_MAX_FRAME - 1] = 0;
++    }
++}
++
++static void save_history(void)
++{
++    struct history_header hdr =
++    {
++        .magic = HISTORY_MAGIC,
++        .message_size = sizeof(struct message),
++        .count = num_messages,
++        .next_id = next_id,
++    };
++    ssize_t size = num_messages * sizeof(struct message);
++    bool ok = false;
++
++    if (!unsaved)
++        return;
++
++    /* write a new file first, so that a flat battery can't lose the old one */
++    int fd = rb->open(HISTORY_FILE ".new", O_WRONLY|O_CREAT|O_TRUNC, 0666);
++    if (fd >= 0)
++    {
++        ok = rb->write(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr) &&
++             rb->write(fd, messages, size) == size;
++        ok = rb->close(fd) >= 0 && ok;
++    }
++    if (ok)
++    {
++        rb->remove(HISTORY_FILE);
++        ok = rb->rename(HISTORY_FILE ".new", HISTORY_FILE) >= 0;
++    }
++
++    unsaved = !ok;
++    save_tick = *rb->current_tick + SAVE_DELAY; /* retry if it failed */
++}
++
++static void load_config(void)
++{
++    char line[64], *name, *value;
++    int fd = rb->open(CONFIG_FILE, O_RDONLY);
++
++    if (fd < 0)
++        return;
++    while (rb->read_line(fd, line, sizeof(line)) > 0)
++    {
++        if (rb->settings_parseline(line, &name, &value) &&
++            !rb->strcmp(name, "utc offset minutes"))
++        {
++            utc_offset = rb->atoi(value);
++            utc_offset_set = true;
++        }
++    }
++    rb->close(fd);
++}
++
++static void save_config(void)
++{
++    int fd = rb->open(CONFIG_FILE, O_WRONLY|O_CREAT|O_TRUNC, 0666);
++
++    if (fd < 0)
++        return;
++    rb->fdprintf(fd, "utc offset minutes: %d\n", utc_offset);
++    rb->close(fd);
++}
++
++static void load_replies(void)
++{
++    static const char * const defaults[] =
++    {
++        "Yes", "No", "On my way", "Got it, thanks", "Where are you?",
++        "Call you later", "Testing from an iPod!",
++    };
++    int fd = rb->open(REPLIES_FILE, O_RDONLY);
++
++    if (fd >= 0)
++    {
++        while (num_replies < MAX_REPLIES &&
++               rb->read_line(fd, replies[num_replies], REPLY_LEN) > 0)
++        {
++            if (replies[num_replies][0])
++                num_replies++;
++        }
++        rb->close(fd);
++        return;
++    }
++
++    fd = rb->open(REPLIES_FILE, O_WRONLY|O_CREAT|O_TRUNC, 0666);
++    for (unsigned i = 0; i < ARRAYLEN(defaults); i++)
++    {
++        rb->strlcpy(replies[num_replies++], defaults[i], REPLY_LEN);
++        if (fd >= 0)
++            rb->fdprintf(fd, "%s\n", defaults[i]);
++    }
++    if (fd >= 0)
++        rb->close(fd);
++}
++
++/** background work, called all the time from the lists **/
++
++static uint32_t now_ms(void)
++{
++    return (uint32_t)*rb->current_tick * (1000 / HZ);
++}
++
++static void poll_node(void)
++{
++    static enum mc_link last_link;
++    static uint8_t buf[256];
++    int len;
++
++    while ((len = rb->serial_raw_read(buf, sizeof(buf))) > 0)
++        mc_rx(&client, buf, len);
++    if (len < 0)
++        mc_rx_lost(&client);
++    mc_tick(&client, now_ms());
++
++    if (client.link != last_link)
++    {
++        last_link = client.link;
++        changed = true;
++    }
++    if (arrived)
++    {
++        arrived = false;
++        rb->backlight_on();
++    }
++    if (unsaved && TIME_AFTER(*rb->current_tick, save_tick))
++        save_history();
++}
++
++static void before_usb(void *param)
++{
++    (void)param;
++    save_history();
++}
++
++/** screens **/
++
++static bool clock_is_wrong(void)
++{
++    return !clock_asked && client.link == MC_LINK_UP &&
++           mc_node_time(&client) < CLOCK_VALID;
++}
++
++enum { LIST_BACK = -1, LIST_MENU = -2, LIST_LEAVE = -3, LIST_CLOCK = -4 };
++
++/* Shows a list until something is chosen. Returns its index or LIST_*. If
++ * update is given, it is called when things change and returns the number of
++ * items. */
++static int run_list(const char *title, int count, list_get_name *get_name,
++                    void *data, int (*update)(struct gui_synclist *list),
++                    int *selected)
++{
++    struct gui_synclist list;
++    int result;
++
++    rb->gui_synclist_init(&list, get_name, data, false, 1, NULL);
++    rb->gui_synclist_set_title(&list, title, Icon_NOICON);
++    rb->gui_synclist_set_nb_items(&list, count);
++    if (update)
++        rb->gui_synclist_set_nb_items(&list, update(&list));
++    if (selected)
++        rb->gui_synclist_select_item(&list, *selected);
++    rb->gui_synclist_draw(&list);
++    changed = false;
++
++    while (true)
++    {
++        /* hurry when we're waiting for the node */
++        int action = rb->get_action(CONTEXT_LIST, client.pending ? 1 : HZ/20);
++
++        poll_node();
++        if (changed && update)
++        {
++            rb->gui_synclist_set_nb_items(&list, update(&list));
++            rb->gui_synclist_draw(&list);
++            changed = false;
++        }
++
++        if (selected && clock_is_wrong()) /* only in the inbox */
++        {
++            result = LIST_CLOCK;
++            break;
++        }
++
++        if (rb->gui_synclist_do_button(&list, &action))
++            continue;
++
++        if (action == ACTION_STD_OK || action == ACTION_STD_CONTEXT)
++        {
++            result = rb->gui_synclist_get_sel_pos(&list);
++            if (rb->gui_synclist_get_nb_items(&list) == 0 ||
++                action == ACTION_STD_CONTEXT)
++                result = LIST_MENU;
++            break;
++        }
++        else if (action == ACTION_STD_MENU)
++        {
++            result = LIST_MENU;
++            break;
++        }
++        else if (action == ACTION_STD_CANCEL)
++        {
++            result = LIST_BACK;
++            break;
++        }
++        else if (rb->default_event_handler_ex(action, before_usb, NULL)
++                 == SYS_USB_CONNECTED)
++        {
++            usb = true;
++            result = LIST_LEAVE;
++            break;
++        }
++    }
++
++    if (selected)
++        *selected = rb->gui_synclist_get_sel_pos(&list);
++    rb->gui_synclist_scroll_stop(&list);
++    return result;
++}
++
++static const char *string_name(int item, void *data, char *buffer,
++                               size_t buffer_len)
++{
++    (void)buffer;
++    (void)buffer_len;
++    return ((const char * const *)data)[item];
++}
++
++/* A menu. Anything but choosing an item returns a negative number. */
++static int run_menu(const char *title, const char * const *items, int count)
++{
++    int i = run_list(title, count, string_name, (void *)items, NULL, NULL);
++    return i == LIST_MENU ? LIST_BACK : i;
++}
++
++static const char *format_offset(char *buffer, size_t size, int minutes,
++                                 const char *unit)
++{
++    int m = minutes < 0 ? -minutes : minutes;
++    (void)unit;
++    rb->snprintf(buffer, size, "UTC%c%d:%02d", minutes < 0 ? '-' : '+',
++                 m / 60, m % 60);
++    return buffer;
++}
++
++static bool ask_utc_offset(void)
++{
++    int minutes = utc_offset;
++
++    if (rb->set_int("Offset from UTC", "", UNIT_INT, &minutes, NULL,
++                    15, -12*60, 14*60, format_offset))
++    {
++        usb = true;
++        return false;
++    }
++    utc_offset = minutes;
++    utc_offset_set = true;
++    save_config();
++    return true;
++}
++
++static void set_node_clock(void)
++{
++    char question[32];
++
++    if (!utc_offset_set && !ask_utc_offset())
++        return;
++
++    struct tm tm = *rb->get_time();
++    uint32_t utc = (uint32_t)rb->mktime(&tm) - utc_offset * 60;
++
++    /* It can only be set back by restarting the node, so better make sure */
++    rb->snprintf(question, sizeof(question), "Is it %02d:%02d UTC now?",
++                 (int)(utc / 3600 % 24), (int)(utc / 60 % 60));
++    if (!rb->yesno_pop(question))
++    {
++        utc_offset_set = false; /* ask again next time */
++        return;
++    }
++
++    if (utc < CLOCK_VALID)
++        rb->splash(HZ*2, "Set the iPod's clock first");
++    else if (utc < mc_node_time(&client))
++        rb->splash(HZ*2, "The node won't set its clock back");
++    else
++    {
++        mc_set_node_time(&client, utc);
++        rb->splash(HZ, "Node clock set");
++    }
++}
++
++static void send_text(const struct dest *to, const char *text)
++{
++    struct message *m;
++    bool ok;
++
++    if (client.link != MC_LINK_UP)
++    {
++        rb->splash(HZ*2, "Not connected to the node");
++        return;
++    }
++
++    if (to->is_channel)
++        ok = mc_send_channel(&client, next_id, to->channel, text);
++    else
++        ok = mc_send_direct(&client, next_id, to->key, text);
++    if (!ok)
++    {
++        rb->splash(HZ*2, "Still sending the last message");
++        return;
++    }
++
++    m = new_message();
++    m->status = ST_QUEUED;
++    m->timestamp = mc_node_time(&client);
++    m->is_channel = to->is_channel;
++    m->channel = to->channel;
++    rb->memcpy(m->key, to->key, MC_KEY_PREFIX);
++    rb->strlcpy(m->peer, to->name, sizeof(m->peer));
++    rb->strlcpy(m->text, text, sizeof(m->text));
++}
++
++static const char *compose_name(int item, void *data, char *buffer,
++                                size_t buffer_len)
++{
++    (void)data;
++    (void)buffer;
++    (void)buffer_len;
++    return item == 0 ? "Write a message..." : replies[item - 1];
++}
++
++/* Returns whether something was sent */
++static bool compose(const struct dest *to)
++{
++    char text[MC_MAX_TEXT + 1];
++    char title[MC_NAME_LEN + 8];
++    int maxlen = to->is_channel ? mc_max_channel_text(&client) : MC_MAX_TEXT;
++    int i;
++
++    rb->snprintf(title, sizeof(title), "To: %s", to->name);
++    i = run_list(title, num_replies + 1, compose_name, NULL, NULL, NULL);
++    if (i < 0)
++        return false;
++
++    if (i > 0)
++        rb->strlcpy(text, replies[i - 1], maxlen + 1);
++    else
++    {
++        text[0] = 0;
++        if (rb->kbd_input(text, maxlen + 1, NULL) < 0 || !text[0])
++            return false;
++        poll_node(); /* catch up */
++    }
++    send_text(to, text);
++    return true;
++}
++
++/* Channels first, then the people */
++static short dest_contacts[MC_MAX_CONTACTS];
++static int num_dest_contacts;
++
++static const char *dest_name(int item, void *data, char *buffer,
++                             size_t buffer_len)
++{
++    (void)data;
++    if (item < client.num_channels)
++        return client.channels[item].name;
++    item -= client.num_channels;
++    if (item >= num_dest_contacts)
++        return "";
++    rb->strlcpy(buffer, client.contacts[dest_contacts[item]].name, buffer_len);
++    return buffer;
++}
++
++static int update_dests(struct gui_synclist *list)
++{
++    (void)list;
++    num_dest_contacts = 0;
++    for (int i = 0; i < client.num_contacts; i++)
++    {
++        int pos = num_dest_contacts;
++
++        if (client.contacts[i].type != MC_CONTACT_CHAT)
++            continue;
++        while (pos > 0 &&
++               rb->strcasecmp(client.contacts[dest_contacts[pos-1]].name,
++                              client.contacts[i].name) > 0)
++        {
++            dest_contacts[pos] = dest_contacts[pos-1];
++            pos--;
++        }
++        dest_contacts[pos] = i;
++        num_dest_contacts++;
++    }
++    return client.num_channels + num_dest_contacts;
++}
++
++static void new_conversation(void)
++{
++    struct dest to;
++    int i;
++
++    rb->memset(&to, 0, sizeof(to));
++    i = run_list("Send to", 0, dest_name, NULL, update_dests, NULL);
++    if (i < 0)
++        return;
++
++    if (i < client.num_channels)
++    {
++        to.is_channel = true;
++        to.channel = client.channels[i].idx;
++        rb->strlcpy(to.name, client.channels[i].name, sizeof(to.name));
++    }
++    else
++    {
++        const struct mc_contact *ct =
++            &client.contacts[dest_contacts[i - client.num_channels]];
++        rb->memcpy(to.key, ct->key, MC_KEY_PREFIX);
++        rb->strlcpy(to.name, ct->name, sizeof(to.name));
++    }
++    compose(&to);
++}
++
++static void view_message(const struct message *m)
++{
++    static const char * const states[] =
++        { "Received", "Sending", "Sent", "Delivered", "Not sent" };
++    static char text[MC_MAX_FRAME + 160];
++    char hops[24] = "";
++    struct tm tm;
++    time_t local = (time_t)m->timestamp + utc_offset * 60;
++
++    rb->gmtime_r(&local, &tm);
++    if (m->status == ST_RECEIVED)
++    {
++        int snr = m->snr4 < 0 ? -m->snr4 : m->snr4;
++        if (m->path_len == MC_PATH_DIRECT)
++            rb->strlcpy(hops, "routed", sizeof(hops));
++        else /* the top two bits are the size of the hashes in the path */
++            rb->snprintf(hops, sizeof(hops), "%d %s", m->path_len & 63,
++                         (m->path_len & 63) == 1 ? "hop" : "hops");
++        rb->snprintf(text, sizeof(text),
++                     "%s\n\n%04d-%02d-%02d %02d:%02d%s\n%s, SNR %s%d.%d dB",
++                     m->text, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
++                     tm.tm_hour, tm.tm_min, utc_offset_set ? "" : " UTC", hops,
++                     m->snr4 < 0 ? "-" : "", snr / 4, (snr % 4) * 10 / 4);
++    }
++    else
++        rb->snprintf(text, sizeof(text),
++                     "%s\n\n%04d-%02d-%02d %02d:%02d%s\n%s",
++                     m->text, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
++                     tm.tm_hour, tm.tm_min, utc_offset_set ? "" : " UTC",
++                     states[m->status]);
++    if (view_text(m->peer, text) == PLUGIN_USB_CONNECTED)
++        usb = true;
++    poll_node();
++}
++
++static void message_menu(uint32_t id)
++{
++    static const char * const items[] = { "Reply", "View", "Delete" };
++    static struct message copy; /* the original may move while we're here */
++    struct dest to;
++    int i;
++
++    for (i = 0; i < num_messages && messages[i].id != id; i++);
++    if (i == num_messages)
++        return;
++    copy = messages[i];
++
++    switch (run_menu(copy.peer, items, ARRAYLEN(items)))
++    {
++    case 0:
++        to.is_channel = copy.is_channel;
++        to.channel = copy.channel;
++        rb->memcpy(to.key, copy.key, MC_KEY_PREFIX);
++        rb->strlcpy(to.name, copy.peer, sizeof(to.name));
++        compose(&to);
++        break;
++    case 1:
++        view_message(&copy);
++        break;
++    case 2:
++        for (i = 0; i < num_messages && messages[i].id != id; i++);
++        if (i == num_messages)
++            break;
++        num_messages--;
++        rb->memmove(&messages[i], &messages[i+1],
++                    (num_messages - i) * sizeof(messages[0]));
++        unsaved = true;
++        break;
++    }
++}
++
++/* Newest first */
++static const char *inbox_name(int item, void *data, char *buffer,
++                              size_t buffer_len)
++{
++    static const char * const marks[] =
++        { "", " [sending]", " [sent]", " [delivered]", " [failed]" };
++    const struct message *m;
++
++    (void)data;
++    if (num_messages == 0)
++        return item == 0 ? "No messages yet" : "";
++    if (item >= num_messages)
++        return "";
++    m = &messages[num_messages - 1 - item];
++
++    if (m->status == ST_RECEIVED)
++        rb->snprintf(buffer, buffer_len, "%s%s %s",
++                     m->peer, m->is_channel ? " |" : ":", m->text);
++    else
++        rb->snprintf(buffer, buffer_len, "> %s: %s%s",
++                     m->peer, m->text, marks[m->status]);
++    return buffer;
++}
++
++static uint32_t inbox_top_id;
++
++static int update_inbox(struct gui_synclist *list)
++{
++    static char title[MC_NAME_LEN + 16];
++    uint32_t top = num_messages ? messages[num_messages - 1].id : 0;
++    int sel = rb->gui_synclist_get_sel_pos(list);
++
++    if (client.link == MC_LINK_UP)
++        rb->snprintf(title, sizeof(title), "Click Wave: %s", client.node_name);
++    else
++        rb->strlcpy(title, client.link == MC_LINK_SYNCING ?
++                    "Click Wave: loading..." : "Click Wave: no node", sizeof(title));
++    rb->gui_synclist_set_title(list, title, Icon_NOICON);
++
++    /* stay on the same message, unless it's the newest */
++    if (sel > 0 && top > inbox_top_id)
++    {
++        sel = MIN(sel + (int)(top - inbox_top_id), num_messages - 1);
++        rb->gui_synclist_set_nb_items(list, num_messages);
++        rb->gui_synclist_select_item(list, sel);
++    }
++    inbox_top_id = top;
++    return MAX(num_messages, 1);
++}
++
++/* Returns true to quit */
++static bool main_menu(void)
++{
++    static const char * const items[] =
++    {
++        "New message", "Announce this node", "Set node clock from iPod",
++        "Set UTC offset", "Delete all messages", "Quit"
++    };
++
++    switch (run_menu("Click Wave", items, ARRAYLEN(items)))
++    {
++    case 0:
++        if (client.link == MC_LINK_UP)
++            new_conversation();
++        else
++            rb->splash(HZ*2, "Not connected to the node");
++        break;
++    case 1:
++        if (client.link == MC_LINK_UP)
++        {
++            mc_send_advert(&client);
++            rb->splash(HZ, "Announcing");
++        }
++        else
++            rb->splash(HZ*2, "Not connected to the node");
++        break;
++    case 2:
++        if (client.link == MC_LINK_UP)
++            set_node_clock();
++        else
++            rb->splash(HZ*2, "Not connected to the node");
++        break;
++    case 3:
++        ask_utc_offset();
++        break;
++    case 4:
++        if (rb->yesno_pop("Delete all messages?"))
++        {
++            num_messages = 0;
++            unsaved = true;
++        }
++        break;
++    case 5:
++        return true;
++    }
++    return false;
++}
++
++static void messenger(void)
++{
++    int selected = 0;
++
++    while (!usb)
++    {
++        inbox_top_id = num_messages ? messages[num_messages - 1].id : 0;
++        int i = run_list("Click Wave", 0, inbox_name, NULL, update_inbox,
++                         &selected);
++
++        if (i == LIST_BACK)
++            return;
++        else if (i == LIST_CLOCK)
++        {
++            clock_asked = true;
++            if (rb->yesno_pop("Node clock is wrong. Set it from the iPod?"))
++                set_node_clock();
++        }
++        else if (i == LIST_MENU || (i >= 0 && num_messages == 0))
++        {
++            if (main_menu())
++                return;
++        }
++        else if (i >= 0 && i < num_messages)
++            message_menu(messages[num_messages - 1 - i].id);
++    }
++}
++
++enum plugin_status plugin_start(const void *parameter)
++{
++    (void)parameter;
++
++    if (!rb->dir_exists(DATA_DIR))
++        rb->mkdir(DATA_DIR);
++    load_config();
++    load_history();
++    load_replies();
++
++    if (!rb->serial_raw_open(BITRATE))
++    {
++        rb->splash(HZ*2, "The dock port is in use");
++        return PLUGIN_ERROR;
++    }
++    mc_init(&client, &callbacks, now_ms());
++
++    messenger();
++
++    rb->serial_raw_close();
++    save_history();
++    return usb ? PLUGIN_USB_CONNECTED : PLUGIN_OK;
++}
+diff --git a/apps/plugins/clickwave/clickwave.make b/apps/plugins/clickwave/clickwave.make
+new file mode 100644
+index 0000000..b781fe3
+--- /dev/null
++++ b/apps/plugins/clickwave/clickwave.make
+@@ -0,0 +1,19 @@
++#             __________               __   ___.
++#   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++#   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
++#   Jukebox    |    |   (  <_> )  \___|    < | \_\ (  <_> > <  <
++#   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
++#                     \/            \/     \/    \/            \/
++#
++
++CLICKWAVE_SRCDIR := $(APPSDIR)/plugins/clickwave
++CLICKWAVE_BUILDDIR := $(BUILDDIR)/apps/plugins/clickwave
++
++CLICKWAVE_SRC := $(call preprocess, $(CLICKWAVE_SRCDIR)/SOURCES)
++CLICKWAVE_OBJ := $(call c2obj, $(CLICKWAVE_SRC))
++
++OTHER_SRC += $(CLICKWAVE_SRC)
++
++ROCKS += $(CLICKWAVE_BUILDDIR)/clickwave.rock
++
++$(CLICKWAVE_BUILDDIR)/clickwave.rock: $(CLICKWAVE_OBJ)
+diff --git a/apps/plugins/clickwave/mc_client.c b/apps/plugins/clickwave/mc_client.c
+new file mode 100644
+index 0000000..0b8f090
+--- /dev/null
++++ b/apps/plugins/clickwave/mc_client.c
+@@ -0,0 +1,593 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Jukebox    |    |   (  <_> )  \___|    < | \_\ (  <_> > <  <
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
++ *                     \/            \/     \/    \/            \/
++ *
++ * Copyright (C) 2002 by Alan Korr & Nick Robinson
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
++ * KIND, either express or implied.
++ *
++ ****************************************************************************/
++
++#ifdef MC_HOST_TEST
++#include <string.h>
++#else
++#include "plugin.h"
++#define strlen(s) rb->strlen(s)
++#endif
++#include "mc_client.h"
++
++/* See examples/companion_radio/MyMesh.cpp in the MeshCore sources */
++#define CMD_APP_START        1
++#define CMD_SEND_TXT_MSG     2
++#define CMD_SEND_CHANNEL_MSG 3
++#define CMD_GET_CONTACTS     4
++#define CMD_GET_DEVICE_TIME  5
++#define CMD_SET_DEVICE_TIME  6
++#define CMD_SEND_SELF_ADVERT 7
++#define CMD_SYNC_NEXT_MSG    10
++#define CMD_DEVICE_QUERY     22
++#define CMD_GET_CHANNEL      31
++
++#define RESP_OK              0
++#define RESP_ERR             1
++#define RESP_CONTACTS_START  2
++#define RESP_CONTACT         3
++#define RESP_END_OF_CONTACTS 4
++#define RESP_SELF_INFO       5
++#define RESP_SENT            6
++#define RESP_CONTACT_MSG     7
++#define RESP_CHANNEL_MSG     8
++#define RESP_CURR_TIME       9
++#define RESP_NO_MORE_MSGS    10
++#define RESP_DEVICE_INFO     13
++#define RESP_CONTACT_MSG_V3  16
++#define RESP_CHANNEL_MSG_V3  17
++#define RESP_CHANNEL_INFO    18
++#define RESP_CHANNEL_DATA    27
++
++#define PUSH_ADVERT          0x80
++#define PUSH_SEND_CONFIRMED  0x82
++#define PUSH_MSG_WAITING     0x83
++
++#define TXT_TYPE_SIGNED      2
++
++#define PROTOCOL_VERSION     3
++
++#define REPLY_TIMEOUT        2000
++#define MAX_RETRIES          3
++#define PARTIAL_TIMEOUT      250   /* give up on half a frame */
++#define POLL_INTERVAL        30000 /* in case we missed a notification */
++#define CONTACTS_INTERVAL    30000 /* don't reload contacts more often */
++
++enum { STEP_QUERY, STEP_START, STEP_TIME, STEP_CHANNELS, STEP_READY };
++
++enum { PARSE_IDLE, PARSE_LEN1, PARSE_LEN2, PARSE_DATA };
++
++#define EXPIRED(now, t) ((int32_t)((now) - (t)) >= 0)
++
++static uint32_t get32(const uint8_t *p)
++{
++    return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static void put32(uint8_t *p, uint32_t v)
++{
++    p[0] = v;
++    p[1] = v >> 8;
++    p[2] = v >> 16;
++    p[3] = v >> 24;
++}
++
++/* Copies text which may lack a terminator, leaving out control characters and
++ * an UTF-8 sequence that was cut off at the end */
++static void copy_text(char *dst, int size, const uint8_t *src, int len)
++{
++    int n = 0;
++
++    for (int i = 0; i < len && src[i] && n < size - 1; i++)
++        dst[n++] = src[i] < ' ' ? ' ' : src[i];
++
++    int start = n;
++    while (start > 0 && n - start < 3 && ((uint8_t)dst[start-1] & 0xc0) == 0x80)
++        start--;
++    if (start > 0 && (uint8_t)dst[start-1] >= 0xc0)
++    {
++        uint8_t lead = dst[start-1];
++        int need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
++        if (n - (start - 1) < need)
++            n = start - 1;
++    }
++    dst[n] = 0;
++}
++
++/** framing **/
++
++void mc_parser_reset(struct mc_parser *p)
++{
++    p->state = PARSE_IDLE;
++}
++
++int mc_parse(struct mc_parser *p, uint8_t c)
++{
++    switch (p->state)
++    {
++    case PARSE_IDLE:
++        if (c == '>')
++            p->state = PARSE_LEN1;
++        break;
++    case PARSE_LEN1:
++        p->len = c;
++        p->state = PARSE_LEN2;
++        break;
++    case PARSE_LEN2:
++        p->len |= c << 8;
++        p->pos = 0;
++        p->state = (p->len > 0 && p->len <= MC_MAX_FRAME) ? PARSE_DATA
++                                                          : PARSE_IDLE;
++        break;
++    case PARSE_DATA:
++        p->buf[p->pos++] = c;
++        if (p->pos == p->len)
++        {
++            p->state = PARSE_IDLE;
++            return p->len;
++        }
++        break;
++    }
++    return 0;
++}
++
++/* Writes a command. Its reply arrives in handle_reply(). */
++static void command(struct mc_client *c, const uint8_t *data, int len)
++{
++    uint8_t frame[3 + MC_MAX_FRAME];
++
++    frame[0] = '<';
++    frame[1] = len;
++    frame[2] = len >> 8;
++    memcpy(&frame[3], data, len);
++    c->cb->write(frame, len + 3);
++
++    c->pending = data[0];
++    c->deadline = c->now + REPLY_TIMEOUT;
++}
++
++/** session **/
++
++static void link_reset(struct mc_client *c)
++{
++    c->link = MC_LINK_DOWN;
++    c->step = STEP_QUERY;
++    c->pending = 0;
++    c->retries = 0;
++}
++
++static void send_done(struct mc_client *c, enum mc_send_status st, uint32_t ack)
++{
++    c->out_queued = false;
++    c->cb->on_send_status(c->out_id, st, ack);
++}
++
++static void start_next_command(struct mc_client *c)
++{
++    uint8_t cmd[16];
++
++    memset(cmd, 0, sizeof(cmd));
++
++    switch (c->step)
++    {
++    case STEP_QUERY:
++        cmd[0] = CMD_DEVICE_QUERY;
++        cmd[1] = PROTOCOL_VERSION;
++        command(c, cmd, 2);
++        return;
++    case STEP_START:
++        cmd[0] = CMD_APP_START;
++        memcpy(&cmd[8], "Rockbox", 7);
++        command(c, cmd, 15);
++        return;
++    case STEP_TIME:
++        cmd[0] = CMD_GET_DEVICE_TIME;
++        command(c, cmd, 1);
++        return;
++    case STEP_CHANNELS:
++        cmd[0] = CMD_GET_CHANNEL;
++        cmd[1] = c->chan_idx;
++        command(c, cmd, 2);
++        return;
++    }
++
++    /* STEP_READY */
++    if (c->want_time)
++    {
++        c->want_time = false;
++        cmd[0] = CMD_SET_DEVICE_TIME;
++        put32(&cmd[1], c->new_time);
++        command(c, cmd, 5);
++    }
++    else if (c->out_queued)
++    {
++        command(c, c->out, c->out_len);
++    }
++    else if (c->want_advert)
++    {
++        c->want_advert = false;
++        cmd[0] = CMD_SEND_SELF_ADVERT;
++        cmd[1] = 1; /* flood */
++        command(c, cmd, 2);
++    }
++    else if (c->want_contacts &&
++             (c->link != MC_LINK_UP ||
++              EXPIRED(c->now, c->last_contacts + CONTACTS_INTERVAL)))
++    {
++        /* want_contacts is cleared when the list is complete */
++        cmd[0] = CMD_GET_CONTACTS;
++        command(c, cmd, 1);
++    }
++    else if (c->want_messages)
++    {
++        c->link = MC_LINK_UP;
++        c->last_poll = c->now;
++        cmd[0] = CMD_SYNC_NEXT_MSG;
++        command(c, cmd, 1);
++    }
++}
++
++static void handle_message(struct mc_client *c, const uint8_t *f, int len)
++{
++    struct mc_message m;
++    bool v3 = f[0] == RESP_CONTACT_MSG_V3 || f[0] == RESP_CHANNEL_MSG_V3;
++    int i = v3 ? 4 : 1;
++
++    memset(&m, 0, sizeof(m));
++    m.is_channel = f[0] == RESP_CHANNEL_MSG || f[0] == RESP_CHANNEL_MSG_V3;
++    if (len < i + (m.is_channel ? 1 : MC_KEY_PREFIX) + 6)
++        return;
++
++    if (v3)
++        m.snr4 = (int8_t)f[1];
++    if (m.is_channel)
++        m.channel = f[i++];
++    else
++    {
++        memcpy(m.key, &f[i], MC_KEY_PREFIX);
++        i += MC_KEY_PREFIX;
++        if (!mc_find_contact(c, m.key))
++            c->want_contacts = true;
++    }
++    m.path_len = f[i++];
++    uint8_t type = f[i++];
++    m.timestamp = get32(&f[i]);
++    i += 4;
++    if (!m.is_channel && type == TXT_TYPE_SIGNED)
++        i += 4; /* room servers put the author's key prefix here */
++    if (i > len)
++        return;
++
++    copy_text(m.text, sizeof(m.text), &f[i], len - i);
++    c->cb->on_message(&m);
++}
++
++static void handle_reply(struct mc_client *c, const uint8_t *f, int len)
++{
++    uint8_t code = f[0];
++    bool done = false;
++
++    switch (c->pending)
++    {
++    case CMD_DEVICE_QUERY:
++        if (code == RESP_DEVICE_INFO || code == RESP_ERR)
++        {
++            c->max_channels = MC_MAX_CHANNELS;
++            if (code == RESP_DEVICE_INFO && len >= 4 && f[1] >= 3 &&
++                f[3] < MC_MAX_CHANNELS)
++                c->max_channels = f[3];
++            c->link = MC_LINK_SYNCING;
++            c->step = STEP_START;
++            done = true;
++        }
++        break;
++
++    case CMD_APP_START:
++        if (code == RESP_SELF_INFO)
++        {
++            if (len > 58)
++                copy_text(c->node_name, sizeof(c->node_name), &f[58], len - 58);
++            c->step = STEP_TIME;
++            done = true;
++        }
++        break;
++
++    case CMD_GET_DEVICE_TIME:
++        if (code == RESP_CURR_TIME && len >= 5)
++        {
++            c->clock_base = get32(&f[1]);
++            c->clock_at = c->now;
++        }
++        if (code == RESP_CURR_TIME || code == RESP_ERR)
++        {
++            if (c->link != MC_LINK_UP)
++            {
++                c->step = STEP_CHANNELS;
++                c->chan_idx = 0;
++                c->num_channels = 0;
++            }
++            else
++                c->step = STEP_READY;
++            done = true;
++        }
++        break;
++
++    case CMD_GET_CHANNEL:
++        if (code == RESP_CHANNEL_INFO && len >= 2 + MC_NAME_LEN &&
++            f[1] == c->chan_idx)
++        {
++            if (f[2] && c->num_channels < MC_MAX_CHANNELS)
++            {
++                struct mc_channel *ch = &c->channels[c->num_channels++];
++                ch->idx = f[1];
++                copy_text(ch->name, sizeof(ch->name), &f[2], MC_NAME_LEN);
++            }
++            c->chan_idx++;
++            done = true;
++        }
++        else if (code == RESP_ERR)
++        {
++            c->chan_idx = c->max_channels;
++            done = true;
++        }
++        if (done && c->chan_idx >= c->max_channels)
++        {
++            c->step = STEP_READY;
++            c->want_contacts = c->want_messages = true;
++        }
++        break;
++
++    case CMD_GET_CONTACTS:
++        c->deadline = c->now + REPLY_TIMEOUT; /* they keep coming */
++        if (code == RESP_CONTACTS_START)
++            c->num_contacts = 0;
++        else if (code == RESP_CONTACT && len >= 132)
++        {
++            if (c->num_contacts < MC_MAX_CONTACTS)
++            {
++                struct mc_contact *ct = &c->contacts[c->num_contacts++];
++                memcpy(ct->key, &f[1], MC_KEY_PREFIX);
++                ct->type = f[33];
++                copy_text(ct->name, sizeof(ct->name), &f[100], MC_NAME_LEN);
++            }
++        }
++        else if (code == RESP_END_OF_CONTACTS)
++        {
++            c->want_contacts = false;
++            c->last_contacts = c->now;
++            done = true;
++        }
++        /* RESP_ERR means the node is still busy with an earlier request; let
++         * it time out and try again */
++        break;
++
++    case CMD_SYNC_NEXT_MSG:
++        if (code == RESP_NO_MORE_MSGS || code == RESP_ERR)
++        {
++            c->want_messages = false;
++            done = true;
++        }
++        else if (code == RESP_CONTACT_MSG || code == RESP_CONTACT_MSG_V3 ||
++                 code == RESP_CHANNEL_MSG || code == RESP_CHANNEL_MSG_V3)
++        {
++            handle_message(c, f, len);
++            done = true; /* and ask for the next one */
++        }
++        else if (code == RESP_CHANNEL_DATA)
++            done = true; /* not text, skip */
++        break;
++
++    case CMD_SEND_TXT_MSG:
++    case CMD_SEND_CHANNEL_MSG:
++        if (code == RESP_OK || code == RESP_SENT || code == RESP_ERR)
++        {
++            send_done(c, code == RESP_ERR ? MC_SEND_FAILED : MC_SEND_SENT,
++                      code == RESP_SENT && len >= 6 ? get32(&f[2]) : 0);
++            done = true;
++        }
++        break;
++
++    case CMD_SET_DEVICE_TIME:
++        if (code == RESP_OK || code == RESP_ERR)
++        {
++            c->step = STEP_TIME; /* read it back */
++            done = true;
++        }
++        break;
++
++    case CMD_SEND_SELF_ADVERT:
++        done = code == RESP_OK || code == RESP_ERR;
++        break;
++    }
++
++    if (done)
++    {
++        c->pending = 0;
++        c->retries = 0;
++    }
++}
++
++static void handle_push(struct mc_client *c, const uint8_t *f, int len)
++{
++    switch (f[0])
++    {
++    case PUSH_MSG_WAITING:
++        c->want_messages = true;
++        break;
++    case PUSH_SEND_CONFIRMED:
++        if (len >= 5)
++            c->cb->on_send_status(0, MC_SEND_DELIVERED, get32(&f[1]));
++        break;
++    case PUSH_ADVERT:
++        if (len >= 1 + MC_KEY_PREFIX && !mc_find_contact(c, &f[1]))
++            c->want_contacts = true;
++        break;
++    }
++}
++
++/** interface **/
++
++void mc_init(struct mc_client *c, const struct mc_callbacks *cb,
++             uint32_t now_ms)
++{
++    memset(c, 0, sizeof(*c));
++    c->cb = cb;
++    c->now = c->last_rx = now_ms;
++    link_reset(c);
++}
++
++void mc_rx(struct mc_client *c, const uint8_t *data, int len)
++{
++    if (len > 0)
++        c->last_rx = c->now;
++
++    while (len-- > 0)
++    {
++        int flen = mc_parse(&c->parser, *data++);
++        if (flen == 0)
++            continue;
++        if (c->parser.buf[0] & 0x80)
++            handle_push(c, c->parser.buf, flen);
++        else
++            handle_reply(c, c->parser.buf, flen);
++    }
++}
++
++void mc_rx_lost(struct mc_client *c)
++{
++    mc_parser_reset(&c->parser);
++    c->want_messages = true; /* might have missed a notification */
++}
++
++void mc_tick(struct mc_client *c, uint32_t now_ms)
++{
++    c->now = now_ms;
++
++    if (c->parser.state != PARSE_IDLE &&
++        EXPIRED(c->now, c->last_rx + PARTIAL_TIMEOUT))
++        mc_parser_reset(&c->parser);
++
++    if (c->pending)
++    {
++        if (!EXPIRED(c->now, c->deadline))
++            return;
++
++        if (c->pending == CMD_SEND_TXT_MSG ||
++            c->pending == CMD_SEND_CHANNEL_MSG)
++        {
++            /* Don't repeat it, that could send it twice */
++            send_done(c, MC_SEND_FAILED, 0);
++        }
++        c->pending = 0;
++        if (++c->retries >= MAX_RETRIES)
++            link_reset(c);
++    }
++
++    if (c->link == MC_LINK_UP &&
++        EXPIRED(c->now, c->last_poll + POLL_INTERVAL))
++        c->want_messages = true;
++
++    start_next_command(c);
++}
++
++static bool queue_text(struct mc_client *c, uint32_t id, int hdrlen,
++                       const char *text, int maxlen)
++{
++    int len = strlen(text);
++
++    if (len > maxlen)
++        len = maxlen;
++    /* don't cut a character in half */
++    while (len > 0 && ((uint8_t)text[len] & 0xc0) == 0x80)
++        len--;
++    memcpy(&c->out[hdrlen], text, len);
++    c->out_len = hdrlen + len;
++    c->out_id = id;
++    c->out_queued = true;
++    return true;
++}
++
++bool mc_send_direct(struct mc_client *c, uint32_t id, const uint8_t *key,
++                    const char *text)
++{
++    if (c->out_queued || c->link != MC_LINK_UP || !text[0])
++        return false;
++
++    c->out[0] = CMD_SEND_TXT_MSG;
++    c->out[1] = 0; /* plain text */
++    c->out[2] = 0; /* first attempt */
++    put32(&c->out[3], mc_node_time(c));
++    memcpy(&c->out[7], key, MC_KEY_PREFIX);
++    return queue_text(c, id, 13, text, MC_MAX_TEXT);
++}
++
++bool mc_send_channel(struct mc_client *c, uint32_t id, uint8_t channel,
++                     const char *text)
++{
++    if (c->out_queued || c->link != MC_LINK_UP || !text[0])
++        return false;
++
++    c->out[0] = CMD_SEND_CHANNEL_MSG;
++    c->out[1] = 0; /* plain text */
++    c->out[2] = channel;
++    put32(&c->out[3], mc_node_time(c));
++    return queue_text(c, id, 7, text, mc_max_channel_text(c));
++}
++
++int mc_max_channel_text(const struct mc_client *c)
++{
++    return MC_MAX_TEXT - 2 - (int)strlen(c->node_name);
++}
++
++uint32_t mc_node_time(const struct mc_client *c)
++{
++    return c->clock_base ? c->clock_base + (c->now - c->clock_at) / 1000 : 0;
++}
++
++void mc_set_node_time(struct mc_client *c, uint32_t utc)
++{
++    c->new_time = utc;
++    c->want_time = true;
++}
++
++void mc_send_advert(struct mc_client *c)
++{
++    c->want_advert = true;
++}
++
++const struct mc_contact *mc_find_contact(const struct mc_client *c,
++                                         const uint8_t *key)
++{
++    for (int i = 0; i < c->num_contacts; i++)
++    {
++        if (!memcmp(c->contacts[i].key, key, MC_KEY_PREFIX))
++            return &c->contacts[i];
++    }
++    return NULL;
++}
++
++const struct mc_channel *mc_find_channel(const struct mc_client *c,
++                                         uint8_t idx)
++{
++    for (int i = 0; i < c->num_channels; i++)
++    {
++        if (c->channels[i].idx == idx)
++            return &c->channels[i];
++    }
++    return NULL;
++}
+diff --git a/apps/plugins/clickwave/mc_client.h b/apps/plugins/clickwave/mc_client.h
+new file mode 100644
+index 0000000..7a84876
+--- /dev/null
++++ b/apps/plugins/clickwave/mc_client.h
+@@ -0,0 +1,146 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Jukebox    |    |   (  <_> )  \___|    < | \_\ (  <_> > <  <
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
++ *                     \/            \/     \/    \/            \/
++ *
++ * Copyright (C) 2002 by Alan Korr & Nick Robinson
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
++ * KIND, either express or implied.
++ *
++ ****************************************************************************/
++
++/* Client for the MeshCore companion radio serial protocol.
++ *
++ * Has no dependencies on Rockbox, so that it can be tested on a PC. Nothing
++ * here blocks: feed it bytes with mc_rx() and call mc_tick() regularly.
++ */
++#ifndef MC_CLIENT_H
++#define MC_CLIENT_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define MC_MAX_FRAME    176
++#define MC_KEY_PREFIX   6
++#define MC_NAME_LEN     32
++#define MC_MAX_TEXT     160     /* what the node accepts */
++#define MC_MAX_CONTACTS 350
++#define MC_MAX_CHANNELS 40
++
++#define MC_CONTACT_CHAT 1       /* a person, not a repeater, room or sensor */
++#define MC_PATH_DIRECT  0xff
++
++struct mc_parser
++{
++    uint8_t state;
++    uint16_t len, pos;
++    uint8_t buf[MC_MAX_FRAME];
++};
++
++struct mc_contact
++{
++    uint8_t key[MC_KEY_PREFIX];
++    uint8_t type;
++    char name[MC_NAME_LEN];
++};
++
++struct mc_channel
++{
++    uint8_t idx;
++    char name[MC_NAME_LEN];
++};
++
++struct mc_message
++{
++    bool is_channel;
++    uint8_t channel;            /* if is_channel */
++    uint8_t key[MC_KEY_PREFIX]; /* if !is_channel */
++    uint8_t path_len;           /* hops, or MC_PATH_DIRECT */
++    int8_t snr4;                /* SNR in dB, times 4 */
++    uint32_t timestamp;         /* UTC, by the sender's clock */
++    char text[MC_MAX_FRAME];
++};
++
++enum mc_send_status
++{
++    MC_SEND_FAILED,
++    MC_SEND_SENT,
++    MC_SEND_DELIVERED,          /* direct messages only */
++};
++
++enum mc_link
++{
++    MC_LINK_DOWN,
++    MC_LINK_SYNCING,
++    MC_LINK_UP,
++};
++
++struct mc_callbacks
++{
++    int (*write)(const void *buf, int len);
++    void (*on_message)(const struct mc_message *msg);
++    /* ack identifies the message in a later MC_SEND_DELIVERED, or is 0 */
++    void (*on_send_status)(uint32_t id, enum mc_send_status st, uint32_t ack);
++};
++
++struct mc_client
++{
++    const struct mc_callbacks *cb;
++    struct mc_parser parser;
++
++    enum mc_link link;
++    char node_name[MC_NAME_LEN];
++    int num_contacts, num_channels;
++    struct mc_contact contacts[MC_MAX_CONTACTS];
++    struct mc_channel channels[MC_MAX_CHANNELS];
++
++    /* private */
++    uint32_t now, last_rx, deadline, last_poll, last_contacts;
++    uint8_t step, pending, retries, chan_idx, max_channels;
++    bool want_messages, want_contacts, want_advert, want_time, polled;
++    uint32_t new_time;
++    uint32_t clock_base, clock_at; /* node clock and when we read it */
++
++    bool out_queued;
++    uint32_t out_id;
++    uint8_t out_len;
++    uint8_t out[MC_MAX_FRAME];
++};
++
++void mc_parser_reset(struct mc_parser *p);
++/* Returns the length of the frame in p->buf when c completes one, else 0 */
++int mc_parse(struct mc_parser *p, uint8_t c);
++
++void mc_init(struct mc_client *c, const struct mc_callbacks *cb,
++             uint32_t now_ms);
++void mc_rx(struct mc_client *c, const uint8_t *data, int len);
++void mc_rx_lost(struct mc_client *c); /* bytes were lost */
++void mc_tick(struct mc_client *c, uint32_t now_ms);
++
++/* These return false if a message is still waiting to go out, or the link is
++ * not up. on_send_status() is called with id later on. */
++bool mc_send_direct(struct mc_client *c, uint32_t id, const uint8_t *key,
++                    const char *text);
++bool mc_send_channel(struct mc_client *c, uint32_t id, uint8_t channel,
++                     const char *text);
++
++uint32_t mc_node_time(const struct mc_client *c); /* 0 if unknown */
++void mc_set_node_time(struct mc_client *c, uint32_t utc);
++void mc_send_advert(struct mc_client *c);
++
++const struct mc_contact *mc_find_contact(const struct mc_client *c,
++                                         const uint8_t *key);
++const struct mc_channel *mc_find_channel(const struct mc_client *c,
++                                         uint8_t idx);
++/* Longest text for a channel message, which also carries our name */
++int mc_max_channel_text(const struct mc_client *c);
++
++#endif /* MC_CLIENT_H */
+diff --git a/firmware/SOURCES b/firmware/SOURCES
+index b11e402..27edb3f 100644
+--- a/firmware/SOURCES
++++ b/firmware/SOURCES
+@@ -420,6 +420,9 @@ drivers/button_queue.c
+ #if (CONFIG_PLATFORM & PLATFORM_NATIVE)
+ #ifdef HAVE_SERIAL
+ drivers/serial.c
++#ifdef HAVE_SERIAL_RAW
++drivers/serial_raw.c
++#endif
+ #endif
+ #endif /* PLATFORM_NATIVE */
+ #ifdef HAVE_TOUCHSCREEN
+diff --git a/firmware/drivers/serial_raw.c b/firmware/drivers/serial_raw.c
+new file mode 100644
+index 0000000..4966cd9
+--- /dev/null
++++ b/firmware/drivers/serial_raw.c
+@@ -0,0 +1,119 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Jukebox    |    |   (  <_> )  \___|    < | \_\ (  <_> > <  <
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
++ *                     \/            \/     \/    \/            \/
++ *
++ * Copyright (C) 2002 by Alan Korr & Nick Robinson
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
++ * KIND, either express or implied.
++ *
++ ****************************************************************************/
++
++/* Raw access to the dock connector serial port.
++ *
++ * Normally every received byte goes to the iAP (Apple accessory) parser.
++ * While raw mode is open, bytes are put in a ring buffer instead, iAP neither
++ * sees nor sends anything, and the bitrate is left alone.
++ */
++#include "config.h"
++#include "system.h"
++#include "kernel.h"
++#include "serial.h"
++
++#define RAW_BUFSIZE 4096 /* power of 2 */
++#define RAW_MASK    (RAW_BUFSIZE - 1)
++#define RAW_TX_TIMEOUT (HZ/10) /* per byte */
++
++static unsigned char raw_buf[RAW_BUFSIZE];
++static volatile unsigned int raw_head, raw_tail;
++static volatile bool raw_active, raw_overflow;
++
++bool serial_raw_active(void)
++{
++    return raw_active;
++}
++
++bool serial_raw_open(int rate)
++{
++    if (raw_active)
++        return false;
++
++    raw_head = raw_tail = 0;
++    raw_overflow = false;
++    raw_active = true;
++    serial_bitrate(rate);
++    return true;
++}
++
++/* The caller has to restore the iAP bitrate afterwards */
++void serial_raw_close(void)
++{
++    raw_active = false;
++}
++
++/* Called by the UART drivers in interrupt context */
++void serial_raw_rx(unsigned char c)
++{
++    /* After an overflow nothing is stored until the reader has caught up, so
++     * that what is in the buffer has no holes in it. */
++    if (raw_overflow)
++        return;
++
++    if (raw_head - raw_tail >= RAW_BUFSIZE)
++    {
++        raw_overflow = true;
++        return;
++    }
++    raw_buf[raw_head & RAW_MASK] = c;
++    raw_head++;
++}
++
++/* Never blocks. Returns the number of bytes read, or -1 once when data was
++ * lost after the bytes returned so far. */
++int serial_raw_read(void *buf, int len)
++{
++    unsigned char *p = buf;
++    int count = 0;
++
++    while (count < len && raw_tail != raw_head)
++    {
++        p[count++] = raw_buf[raw_tail & RAW_MASK];
++        raw_tail++;
++    }
++
++    if (count == 0 && len > 0 && raw_overflow)
++    {
++        raw_overflow = false;
++        return -1;
++    }
++    return count;
++}
++
++/* Returns the number of bytes written, less than len if the port is stuck */
++int serial_raw_write(const void *buf, int len)
++{
++    const unsigned char *p = buf;
++
++    if (!raw_active || !serial_raw_connected())
++        return 0;
++
++    for (int i = 0; i < len; i++)
++    {
++        long timeout = current_tick + RAW_TX_TIMEOUT;
++        while (!tx_rdy())
++        {
++            if (TIME_AFTER(current_tick, timeout))
++                return i;
++        }
++        tx_writec(p[i]);
++    }
++    return len;
++}
+diff --git a/firmware/export/config/ipod6g.h b/firmware/export/config/ipod6g.h
+index 82aad62..ff741d7 100644
+--- a/firmware/export/config/ipod6g.h
++++ b/firmware/export/config/ipod6g.h
+@@ -275,6 +275,11 @@
+ #define HAVE_MIKEY_REMOTE
+ #endif
+ 
++/* Plugins can take over the dock serial port */
++#ifndef BOOTLOADER
++#define HAVE_SERIAL_RAW
++#endif
++
+ /* Define this if you can switch on/off the accessory power supply */
+ #define HAVE_ACCESSORY_SUPPLY
+ 
+diff --git a/firmware/export/config/ipodvideo.h b/firmware/export/config/ipodvideo.h
+index f409e4e..4c7314d 100644
+--- a/firmware/export/config/ipodvideo.h
++++ b/firmware/export/config/ipodvideo.h
+@@ -238,6 +238,11 @@
+ #define IPOD_ACCESSORY_PROTOCOL
+ #define HAVE_SERIAL
+ 
++/* Plugins can take over the dock serial port */
++#ifndef BOOTLOADER
++#define HAVE_SERIAL_RAW
++#endif
++
+ /* DMA is used only for reading on PP502x because although reads are ~8x faster
+  * writes appear to be ~25% slower.
+  */
+diff --git a/firmware/export/serial.h b/firmware/export/serial.h
+index acbcbb4..34da3a0 100644
+--- a/firmware/export/serial.h
++++ b/firmware/export/serial.h
+@@ -21,6 +21,9 @@
+ #ifndef __SERIAL_H__
+ #define __SERIAL_H__
+ 
++#include <stdbool.h>
++#include "config.h"
++
+ extern void serial_setup(void);
+ extern void serial_bitrate(int rate);
+ extern int remote_control_rx(void);
+@@ -29,4 +32,15 @@ extern void serial_tx_raw(const unsigned char *buf, int len);
+ extern void tx_writec(unsigned char c);
+ extern int tx_rdy(void);
+ 
++#ifdef HAVE_SERIAL_RAW
++/* Exclusive raw access to the dock serial port, see drivers/serial_raw.c */
++extern bool serial_raw_open(int rate);
++extern void serial_raw_close(void);
++extern bool serial_raw_active(void);
++extern bool serial_raw_connected(void); /* target specific */
++extern int serial_raw_read(void *buf, int len);
++extern int serial_raw_write(const void *buf, int len);
++extern void serial_raw_rx(unsigned char c);
++#endif
++
+ #endif
+diff --git a/firmware/target/arm/pp/uart-pp.c b/firmware/target/arm/pp/uart-pp.c
+index 3f67994..337a335 100644
+--- a/firmware/target/arm/pp/uart-pp.c
++++ b/firmware/target/arm/pp/uart-pp.c
+@@ -186,6 +186,13 @@ void serial_bitrate(int rate)
+     }
+ }
+ 
++#ifdef HAVE_SERIAL_RAW
++bool serial_raw_connected(void)
++{
++    return true; /* always powered, no way to tell */
++}
++#endif
++
+ int tx_rdy(void)
+ {
+     if((*SERn->LSR & 0x20))
+@@ -216,6 +223,13 @@ void SERIAL_ISR(int port)
+     while((*SERn->LSR & 0x1))
+     {
+         temp = (*SERn->RBR_THR_DLL & 0xFF);
++#ifdef HAVE_SERIAL_RAW
++        if (serial_raw_active())
++        {
++            serial_raw_rx(temp);
++            continue;
++        }
++#endif
+         if (SERn->newpkt && SERn->autobaud > 0)
+         {
+             if (SERn->autobaud == 1)
+diff --git a/firmware/target/arm/s5l8702/ipod6g/serial-6g.c b/firmware/target/arm/s5l8702/ipod6g/serial-6g.c
+index 539553c..6b8be9e 100644
+--- a/firmware/target/arm/s5l8702/ipod6g/serial-6g.c
++++ b/firmware/target/arm/s5l8702/ipod6g/serial-6g.c
+@@ -205,6 +205,13 @@ static void serial_acc_tick(void)
+ #endif
+ }
+ 
++#ifdef HAVE_SERIAL_RAW
++bool serial_raw_connected(void)
++{
++    return acc_plugged;
++}
++#endif
++
+ void serial_setup(void)
+ {
+     uartc_close(ser_port.uartc);
+@@ -243,7 +250,8 @@ void serial_bitrate(int rate)
+     }
+     else {
+         uint32_t brdata;
+-        if      (rate == 57600) brdata = BRDATA_57600;
++        if      (rate == 115200) brdata = BRDATA_115200;
++        else if (rate == 57600) brdata = BRDATA_57600;
+         else if (rate == 38400) brdata = BRDATA_38400;
+         else if (rate == 19200) brdata = BRDATA_19200;
+         else brdata = BRDATA_9600;
+@@ -261,6 +269,15 @@ static void iap_rx_isr(int len, char *data, char *err, uint32_t abr_cnt)
+ 
+     static int sync_retry;
+ 
++#ifdef HAVE_SERIAL_RAW
++    if (serial_raw_active())
++    {
++        while (len-- > 0)
++            serial_raw_rx(*data++);
++        return;
++    }
++#endif
++
+     if (abr_status == ABR_STATUS_LAUNCHED) {
+         /* autobauding */
+         if (abr_cnt) {
+diff --git a/uisimulator/common/SOURCES b/uisimulator/common/SOURCES
+index 6d15a04..bc37e46 100644
+--- a/uisimulator/common/SOURCES
++++ b/uisimulator/common/SOURCES
+@@ -16,6 +16,9 @@ load_code-sim.c
+ #endif
+ 
+ stubs.c
++#ifdef HAVE_SERIAL_RAW
++serial_raw-sim.c
++#endif
+ 
+ #else
+ dummylib.c /* for now, so the lib actually builds */
+diff --git a/uisimulator/common/serial_raw-sim.c b/uisimulator/common/serial_raw-sim.c
+new file mode 100644
+index 0000000..019f8e9
+--- /dev/null
++++ b/uisimulator/common/serial_raw-sim.c
+@@ -0,0 +1,86 @@
++/***************************************************************************
++ *             __________               __   ___.
++ *   Open      \______   \ ____   ____ |  | _\_ |__   _______  ___
++ *   Source     |       _//  _ \_/ ___\|  |/ /| __ \ /  _ \  \/  /
++ *   Jukebox    |    |   (  <_> )  \___|    < | \_\ (  <_> > <  <
++ *   Firmware   |____|_  /\____/ \___  >__|_ \|___  /\____/__/\_ \
++ *                     \/            \/     \/    \/            \/
++ *
++ * Copyright (C) 2002 by Alan Korr & Nick Robinson
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License
++ * as published by the Free Software Foundation; either version 2
++ * of the License, or (at your option) any later version.
++ *
++ * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
++ * KIND, either express or implied.
++ *
++ ****************************************************************************/
++
++/* Simulated dock serial port: a TCP connection to localhost. The port is
++ * taken from the RB_SERIAL_PORT environment variable, default 45115. */
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <errno.h>
++#include <signal.h>
++#include <sys/types.h>
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++
++static int sock = -1;
++
++bool serial_raw_open(int rate)
++{
++    (void)rate;
++    const char *env = getenv("RB_SERIAL_PORT");
++    struct sockaddr_in addr;
++
++    if (sock >= 0)
++        return false;
++
++    memset(&addr, 0, sizeof(addr));
++    addr.sin_family = AF_INET;
++    addr.sin_port = htons(env ? atoi(env) : 45115);
++    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++
++    signal(SIGPIPE, SIG_IGN);
++    sock = socket(AF_INET, SOCK_STREAM, 0);
++    if (sock >= 0 && connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0)
++    {
++        close(sock);
++        sock = -1;
++    }
++    if (sock >= 0)
++        fcntl(sock, F_SETFL, O_NONBLOCK);
++
++    /* like the real port, opening works with nothing at the other end */
++    return true;
++}
++
++void serial_raw_close(void)
++{
++    if (sock >= 0)
++        close(sock);
++    sock = -1;
++}
++
++bool serial_raw_connected(void)
++{
++    return sock >= 0;
++}
++
++int serial_raw_read(void *buf, int len)
++{
++    int ret = sock >= 0 ? (int)recv(sock, buf, len, 0) : 0;
++    return ret < 0 ? 0 : ret;
++}
++
++int serial_raw_write(const void *buf, int len)
++{
++    int ret = sock >= 0 ? (int)send(sock, buf, len, 0) : 0;
++    return ret < 0 ? 0 : ret;
++}

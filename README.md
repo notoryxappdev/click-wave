@@ -1,0 +1,146 @@
+# Click Wave
+
+Off-grid text messages on an iPod Classic. Click Wave is a small MeshCore LoRa
+node that plugs into the iPod's dock connector, plus a Rockbox plugin for
+reading and sending messages with the click wheel.
+
+Made for the iPod 5th gen. The 7th gen code is included, but its wiring isn't
+worked out yet (below). Project page: https://meshmayhem.org/ClickWave
+
+![Click Wave inbox, reply list, message menu and main menu](images/screens.png)
+
+*Simulator screenshots with made-up messages.*
+
+**Status: experimental.** It works in the Rockbox simulator with a pretend
+node. Nobody has run it on a real iPod or with a real radio yet, and the node
+firmware settings haven't been compiled yet. Back up your iPod first.
+
+## What's here
+
+| File | What it is |
+|---|---|
+| `firmware/click-wave.patch` | Everything for Rockbox: dock port access, the plugin, simulator support |
+| `node/platformio.local.ini` | MeshCore build for the node: Bluetooth plus dock serial |
+| `test/` | Protocol tests, and a pretend node for the simulator |
+
+The ready-to-install 5th gen package, `click-wave-ipod5g.zip`, is on the
+[Releases page](https://github.com/notoryxappdev/click-wave/releases).
+
+## 1. The node
+
+Seeed XIAO ESP32-S3 + Wio-SX1262 **kit**, its antenna, and a small LiPo.
+
+1. Get the [MeshCore](https://github.com/meshcore-dev/MeshCore) sources (made
+   against 1.19.0) and copy `node/platformio.local.ini` into them.
+2. `pio run -e click_wave -t upload`
+3. Connect with the MeshCore phone app and **set the radio settings for your
+   region**. The default frequency, 869.618 MHz, is for Europe.
+4. Check that it can talk to your local mesh, then disconnect the phone.
+
+Use the phone or the iPod, not both at once: the node sends its replies to
+both, and each message is handed out only once.
+
+Never power the node without its antenna.
+
+## 2. Wiring
+
+| iPod dock connector | XIAO |
+|---|---|
+| Pin 12, iPod TX | D7 (RX), through 1 kOhm |
+| Pin 13, iPod RX | D6 (TX), through 1 kOhm |
+| Pin 1 or 2, ground | GND |
+
+- Pin numbers are from published pinouts, and some breakouts number the pins
+  from the other end. Before connecting the node, use a multimeter to check
+  that the pin you think is ground has continuity to the iPod's metal back.
+- Both sides use 3.3 V. The resistors limit current when only one is on.
+- Power the node from its own battery. Don't connect any dock power pins.
+
+**7th gen:** its port only turns on when it senses an accessory. Which pin or
+resistor triggers that still has to be worked out.
+
+## 3. Rockbox
+
+### Install the ready-made package (5th gen only)
+
+1. Connect the iPod in disk mode and copy its hidden `.rockbox` folder to your
+   Mac as a backup.
+2. Merge the package into it, with your iPod's name in place of `IPOD`:
+
+   ```
+   unzip -o click-wave-ipod5g.zip -d /Volumes/IPOD
+   ```
+
+   Don't drag the folder over in Finder: that replaces `.rockbox` and loses your
+   settings, themes and fonts.
+3. Eject the iPod and restart it.
+
+If something goes wrong, put the backup of `.rockbox` back. If Rockbox won't
+start, hold Menu + Select to restart, then hold Select + Play for disk mode.
+
+### Or build it yourself
+
+Made against Rockbox `01195fb32263ae82feac92ba58f836f60d620e59`. You need Rockbox's own ARM compiler, which
+`tools/rockboxdev.sh` downloads and builds (choose `a` for ARM).
+
+```
+git clone https://github.com/Rockbox/rockbox.git && cd rockbox
+git checkout 01195fb32263ae82feac92ba58f836f60d620e59
+git apply /path/to/click-wave.patch
+mkdir build && cd build
+../tools/configure --target=ipodvideo --type=n
+make -j8 && make zip
+```
+
+One build works for all 5th gen sizes.
+
+Then install `rockbox.zip` as above.
+The whole build is needed, not only the plugin. To go back, install normal
+Rockbox again. The bootloader isn't touched.
+
+## Using it
+
+Plugins > Applications > clickwave
+
+| Button | Does |
+|---|---|
+| Wheel | Move |
+| Select | Open a message: reply, view, delete |
+| Menu, or hold Select | New message, announce, clock, quit |
+| Left | Back / quit |
+
+- Canned replies are in `/.rockbox/clickwave/replies.txt`, one per line, 20 at
+  most.
+- The last 200 messages are kept, and saved 30 seconds after a change and when
+  you quit.
+- Messages only arrive while the plugin is open. The node holds on to them
+  until then. Music should keep playing.
+- Dock remotes and similar accessories don't work while the plugin is open.
+- The node forgets the time when it loses power. The plugin offers to set it.
+
+## Trying it without hardware
+
+Run `python3 test/fake_node.py`, then open the plugin in a Rockbox simulator
+build (`--type=s`). Lines typed into the fake node arrive as messages.
+
+To run the protocol tests, with `R` as the patched Rockbox sources and `M` as
+the MeshCore sources:
+
+```
+cd test; P=$R/apps/plugins/clickwave
+cc -DMC_HOST_TEST -c $P/mc_client.c -o /tmp/mc_client.o
+c++ -std=c++17 -I. -I$M/src -I$P test_client.cpp $M/src/helpers/ArduinoSerialInterface.cpp /tmp/mc_client.o -o /tmp/test_client
+/tmp/test_client
+```
+
+## License and credits
+
+GPL version 2 or later, the same as Rockbox. See `LICENSE`. The Rockbox source
+for each release is attached to it.
+
+Built on [Rockbox](https://www.rockbox.org/) and made to talk to
+[MeshCore](https://meshcore.io/). Click Wave isn't affiliated with or endorsed
+by Apple, Rockbox or MeshCore. iPod is a trademark of Apple Inc.
+
+This project was made with substantial help from generative AI (Anthropic's
+Claude).
