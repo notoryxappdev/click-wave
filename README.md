@@ -12,8 +12,8 @@ worked out yet (below). Project page: https://meshmayhem.org/ClickWave
 *Simulator screenshots with made-up messages.*
 
 **Status: experimental.** It works in the Rockbox simulator with a pretend
-node. Nobody has run it on a real iPod or with a real radio yet, and the node
-firmware settings haven't been compiled yet. Back up your iPod first.
+node, and the node firmware compiles. Nobody has run either on a real iPod or a
+real radio yet. Back up your iPod first.
 
 ## What's here
 
@@ -23,17 +23,26 @@ firmware settings haven't been compiled yet. Back up your iPod first.
 | `node/platformio.local.ini` | MeshCore build for the node: Bluetooth plus dock serial |
 | `test/` | Protocol tests, and a pretend node for the simulator |
 
-The ready-to-install 5th gen package, `click-wave-ipod5g.zip`, is on the
+The iPod package, `click-wave-ipod5g.zip`, and the node firmware,
+`click-wave-node.bin`, are on the
 [Releases page](https://github.com/notoryxappdev/click-wave/releases).
 
 ## 1. The node
 
 Seeed XIAO ESP32-S3 + Wio-SX1262 **kit**, its antenna, and a small LiPo.
 
-1. Get the [MeshCore](https://github.com/meshcore-dev/MeshCore) sources (made
-   against 1.19.0) and copy `node/platformio.local.ini` into them.
-2. `pio run -e click_wave -t upload`
-3. Connect with the MeshCore phone app and **set the radio settings for your
+1. Get `click-wave-node.bin` from the
+   [Releases page](https://github.com/notoryxappdev/click-wave/releases).
+2. Attach the antenna, plug the board in by USB, and load it (this
+   replaces the firmware that's on it):
+
+   ```
+   pip install esptool
+   esptool.py --chip esp32s3 write_flash 0x0 click-wave-node.bin
+   ```
+
+3. Connect with the MeshCore phone app (the PIN should be `123456` if the node
+   has no screen) and **set the radio settings for your
    region**. The default frequency, 869.618 MHz, is for Europe.
 4. Check that it can talk to your local mesh, then disconnect the phone.
 
@@ -41,6 +50,11 @@ Use the phone or the iPod, not both at once: the node sends its replies to
 both, and each message is handed out only once.
 
 Never power the node without its antenna.
+
+To build it yourself, get the
+[MeshCore 1.19.0 source](https://github.com/meshcore-dev/MeshCore/tree/companion-v1.19.0),
+copy `node/platformio.local.ini` into its top folder and run
+`pio run -e click_wave -t upload`.
 
 ## 2. Wiring
 
@@ -136,7 +150,8 @@ c++ -std=c++17 -I. -I$M/src -I$P test_client.cpp $M/src/helpers/ArduinoSerialInt
 ## License and credits
 
 GPL version 2 or later, the same as Rockbox. See `LICENSE`. The Rockbox source
-for each release is attached to it.
+for each release is attached to it. The node firmware is unmodified MeshCore
+1.19.0 (MIT license) with the settings in `node/`.
 
 Built on [Rockbox](https://www.rockbox.org/) and made to talk to
 [MeshCore](https://meshcore.io/). Click Wave isn't affiliated with or endorsed
