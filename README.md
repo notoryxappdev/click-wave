@@ -1,8 +1,8 @@
 # Click Wave
 
-Off-grid text messages on an iPod Classic. Click Wave is a small MeshCore LoRa
-node that plugs into the iPod's dock connector, plus a Rockbox plugin for
-reading and sending messages with the click wheel.
+Off-grid text messages on an iPod Classic. Click Wave puts a small MeshCore
+LoRa node inside the iPod, wired to the dock connector's serial pins, plus a
+Rockbox plugin for reading and sending messages with the click wheel.
 
 Made for the iPod 5th gen. The 7th gen code is included, but its wiring isn't
 worked out yet (below). Project page: https://meshmayhem.org/ClickWave
@@ -13,7 +13,8 @@ worked out yet (below). Project page: https://meshmayhem.org/ClickWave
 
 **Status: experimental.** It works in the Rockbox simulator with a pretend
 node, and the node firmware compiles. Nobody has run either on a real iPod or a
-real radio yet. Back up your iPod first.
+real radio yet, and the case hasn't been printed. Back up your iPod first, and
+read [Battery safety](#battery-safety) before you open it.
 
 ## What's here
 
@@ -29,7 +30,19 @@ The iPod package, `click-wave-ipod5g.zip`, and the node firmware,
 
 ## 1. The node
 
-Seeed XIAO ESP32-S3 + Wio-SX1262 **kit**, its antenna, and a small LiPo.
+You need:
+
+- A Seeed XIAO ESP32-S3 + Wio-SX1262 **kit**
+- A flat, stick-on antenna for your region's frequency that fits the kit's
+  antenna connector
+- A protected 3.7 V LiPo with a small plug, and the matching socket. The case
+  has room for one up to 4 x 30 x 40 mm (size 403040).
+- Two 1 kOhm resistors, thin wire, heat-shrink and a multimeter
+- A flash storage board in the iPod in place of the hard drive. The case is
+  being designed around the [iFlash Solo](https://www.iflash.xyz/store/iflash-solo/).
+
+Wait for the finished case before you buy parts to fit it, because sizes may
+change.
 
 1. Get `click-wave-node.bin` from the
    [Releases page](https://github.com/notoryxappdev/click-wave/releases).
@@ -64,14 +77,60 @@ copy `node/platformio.local.ini` into its top folder and run
 | Pin 13, iPod RX | D6 (TX), through 1 kOhm |
 | Pin 1 or 2, ground | GND |
 
-- Pin numbers are from published pinouts, and some breakouts number the pins
-  from the other end. Before connecting the node, use a multimeter to check
-  that the pin you think is ground has continuity to the iPod's metal back.
+- **Unplug and remove the iPod's battery before you solder.** Inside the iPod,
+  the wires go to the back of the dock connector. You don't need a dock
+  breakout for that, but one is handy for trying the wiring on a desk first.
+- Pin numbers are from published pinouts, and pins can be numbered from either
+  end. With the battery out, use a multimeter to check that the pin you think
+  is ground has continuity to the iPod's original metal back or another known
+  ground.
 - Both sides use 3.3 V. The resistors limit current when only one is on.
 - Power the node from its own battery. Don't connect any dock power pins.
+- Put heat-shrink over both resistors and each dock joint. Power pins are close
+  by.
 
 **7th gen:** its port only turns on when it senses an accessory. Which pin or
 resistor triggers that still has to be worked out.
+
+## The case
+
+**In design, not ready to build.** A deeper plastic back is meant to hold
+everything inside the iPod. It has only been checked on screen, several part
+sizes are still estimates, and its files aren't available yet.
+
+![Exploded drawing of the case: storage board, iPod battery, shelf, radio boards and their battery, flat antenna, and the deep back](images/case.png)
+
+*Simplified drawing. Dark gray: flash storage board. Yellow: iPod battery. Blue:
+printed shelf and battery cover. Green: radio boards. Gray block: radio battery.
+Orange: flat antenna. The iPod's own jack, switch and cables aren't shown.*
+
+- The back is 16.5 mm deep. The thick back it's based on is 12.3 mm.
+- The headphone, hold switch and dock openings stay where they were. The radio's
+  USB-C port comes out of the long side.
+- It's drawn around a 2000 mAh "square" iPod battery, about 5 x 40 x 45 mm.
+- It prints as three parts in PETG, about 27 g, with no supports. Carbon- or
+  metal-filled filament can block the radio.
+- Range is unknown. The antenna sits close to a battery and metal, which will
+  probably shorten it.
+
+Still to do: print a test copy, measure the real parts, and add supports that
+hold the storage board away from the battery.
+
+## Battery safety
+
+Two lithium batteries share one closed case. A pierced, crushed or shorted
+battery can catch fire, and a plastic case won't contain it. This design has had
+no safety testing. Have someone qualified look over your build before you use it.
+
+- Solder with both batteries out. Solder the socket to the radio board, check +
+  and - with a multimeter, and plug its battery in last.
+- Keep hard edges off the batteries. Never press the case closed on one, and stop
+  using any battery that looks puffy.
+- Charge each battery outside the case the first time, on a surface that won't
+  burn, and stay with it.
+- Don't use PLA for the case. It can soften in a hot car.
+- Before you fly, unplug the radio's battery or turn off transmitting. There's no
+  off switch.
 
 ## 3. Rockbox
 
@@ -152,6 +211,13 @@ c++ -std=c++17 -I. -I$M/src -I$P test_client.cpp $M/src/helpers/ArduinoSerialInt
 GPL version 2 or later, the same as Rockbox. See `LICENSE`. The Rockbox source
 for each release is attached to it. The node firmware is unmodified MeshCore
 1.19.0 (MIT license) with the settings in `node/`.
+
+The case is based on
+[iPod Classic Thick back](https://www.thingiverse.com/thing:4970296) by
+Pendleton115, a remix of a back by DIANEXIS, used under
+[Creative Commons Attribution](https://creativecommons.org/licenses/by/4.0/). It
+was made deeper, with thicker walls and places for the radio, batteries and
+antenna. `images/case.png` shows it and is under the same license.
 
 Built on [Rockbox](https://www.rockbox.org/) and made to talk to
 [MeshCore](https://meshcore.io/). Click Wave isn't affiliated with or endorsed
